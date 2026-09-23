@@ -9,7 +9,10 @@
  *      leaderBoardUpdate イベントの leaderBoard.totalPoint を 1 回受け取って切断
  *   4. data2 シートの「総ポイント数」列(H)と「ポイント最終更新」列(M)を
  *      streamUuid をキーに更新
- *   5. 終了
+ *   5. AO列以降に、その配信を取得した回数に応じたポイント推移を記録する
+ *      （1回目=10分目, 2回目=20分目, … の列に「実質ポイント(H−R)」を書き込み、
+ *      ポイント数と時間経過の関係を後から追える形にする。列が足りなければ自動拡張）
+ *   6. 終了
  *
  * 行の作成・その他の列はバインド GAS（Code.gs）が担当する。
  * このスクリプトは行を作らない。GAS がまだ行を作っていない配信の
@@ -58,6 +61,15 @@ const UA =
 // 1 回だけ書き、withny の持ち越し仕様に対応する（実質ポイント = 総ポイント数 − 開始時ポイント）。
 const COL = { TOTAL_POINTS: 'H', POINTS_UPDATE: 'M', START_POINTS: 'R' };
 const COL_IDX = { UUID: 0, START_POINTS: 17 }; // A2:R の 0 始まりインデックス
+
+// ポイント推移（AO列〜）。この配信を取得した回数＝10分間隔のサンプル番号として、
+// 1回目→AO(41列目)、2回目→AP、… に「実質ポイント(H−R)」を書き込む。
+// 列が足りなくなったら gridProperties.columnCount を拡張する。
+const TIME_SERIES = {
+  START_COL: 41,       // AO。Code.gs 側で手管理の S〜AN(19〜40列) の続き
+  INTERVAL_MIN: 10,     // Code.gs の WITHNY.TRIGGER_MINUTES と合わせる
+  COLUMN_BUFFER: 20,    // 拡張時に一緒に広げておく余裕列数
+};
 
 // 投げ銭ランキング上位を書き出すシート（持ち越し補正なしの生の point）。
 // 行: streamUuid / 配信者 / 1位名 / 1位pt / 2位名 / 2位pt / … / 10位名 / 10位pt（A〜V の 22 列）
@@ -342,8 +354,21 @@ async function writeToSheet(points) {
   const base = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(CFG.spreadsheetId);
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
 
-  // A〜R を読み出して uuid -> {行番号, 開始時ポイント既設か}
-  const range = encodeURIComponent(CFG.sheetName + '!A2:R');
+  // シートのメタ情報（sheetId・現在の列数）。列拡張と読み取り範囲の決定に使う
+  const metaRes = await fetch(
+    base + '?fields=' + encodeURIComponent('sheets.properties(sheetId,title,gridProperties)'),
+    { headers }
+  );
+  if (!metaRes.ok) throw new Error('Sheets get(meta) ' + metaRes.status + ': ' + (await metaRes.text()).slice(0, 300));
+  const sheetProps = ((await metaRes.json()).sheets || [])
+    .map((s) => s.properties)
+    .find((p) => p.title === CFG.sheetName);
+  if (!sheetProps) throw new Error('シート「' + CFG.sheetName + '」が見つかりません');
+  const sheetId = sheetProps.sheetId;
+  let colCount = sheetProps.gridProperties.columnCount;
+
+  // A〜（現在の列数）を読み出して uuid -> {行番号, 開始時ポイント既設か, ポイント推移の埋まり具合}
+  const range = encodeURIComponent(CFG.sheetName + '!A2:' + colLetter(colCount));
   const getRes = await fetch(base + '/values/' + range, { headers });
   if (!getRes.ok) throw new Error('Sheets get ' + getRes.status + ': ' + (await getRes.text()).slice(0, 300));
   const rows = (await getRes.json()).values || [];
@@ -352,14 +377,22 @@ async function writeToSheet(points) {
     const uuid = r[COL_IDX.UUID];
     if (!uuid) return;
     const sp = r[COL_IDX.START_POINTS];
-    rowByUuid.set(String(uuid), { row: i + 2, hasStart: sp !== undefined && sp !== '' });
+    rowByUuid.set(String(uuid), {
+      row: i + 2,
+      hasStart: sp !== undefined && sp !== '',
+      startPoints: Number(sp) || 0,
+      cells: r,
+    });
   });
 
   const stamp = jstStamp(new Date());
   const data = [];
+  const tsWrites = []; // ポイント推移列への書き込み { col, row, minute, value }
   let matched = 0;
   let pending = 0;
   let baselines = 0;
+  let neededMaxCol = colCount;
+
   for (const p of points) {
     const hit = rowByUuid.get(p.uuid);
     if (!hit) { pending++; continue; } // GAS がまだ行を作っていない。累計値なので次回でOK
@@ -367,11 +400,47 @@ async function writeToSheet(points) {
     data.push({ range: CFG.sheetName + '!' + COL.TOTAL_POINTS + row, values: [[p.totalPoint]] });
     data.push({ range: CFG.sheetName + '!' + COL.POINTS_UPDATE + row, values: [[stamp]] });
     // 開始時ポイント（ベースライン）はこの配信で初めて観測したときだけ書く
+    let baseline = hit.startPoints;
     if (!hit.hasStart) {
       data.push({ range: CFG.sheetName + '!' + COL.START_POINTS + row, values: [[p.totalPoint]] });
       baselines++;
+      baseline = p.totalPoint;
     }
+
+    // ポイント推移（AO列〜）: 今回がこの配信で何回目の取得かを判定し、
+    // 対応する列に実質ポイント（総ポイント数－開始時ポイント）を記録する
+    const slotIndex = firstEmptyTimeSeriesSlot_(hit.cells);
+    const col = TIME_SERIES.START_COL + slotIndex;
+    tsWrites.push({ col, row, minute: (slotIndex + 1) * TIME_SERIES.INTERVAL_MIN, value: p.totalPoint - baseline });
+    if (col > neededMaxCol) neededMaxCol = col;
+
     matched++;
+  }
+
+  // ポイント推移列が現在の列数を超える場合はシートの列数を拡張する
+  if (neededMaxCol > colCount) {
+    const newColCount = neededMaxCol + TIME_SERIES.COLUMN_BUFFER;
+    const expRes = await fetch(base + ':batchUpdate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        requests: [{
+          updateSheetProperties: {
+            properties: { sheetId, gridProperties: { columnCount: newColCount } },
+            fields: 'gridProperties.columnCount',
+          },
+        }],
+      }),
+    });
+    if (!expRes.ok) throw new Error('列の拡張に失敗 ' + expRes.status + ': ' + (await expRes.text()).slice(0, 300));
+    colCount = newColCount;
+    log('ポイント推移列を ' + colLetter(neededMaxCol) + ' 列目まで拡張しました');
+  }
+
+  for (const w of tsWrites) {
+    const letter = colLetter(w.col);
+    data.push({ range: CFG.sheetName + '!' + letter + '1', values: [[w.minute + '分目']] });
+    data.push({ range: CFG.sheetName + '!' + letter + w.row, values: [[w.value]] });
   }
 
   if (!data.length) {
@@ -386,6 +455,25 @@ async function writeToSheet(points) {
   });
   if (!upRes.ok) throw new Error('Sheets batchUpdate ' + upRes.status + ': ' + (await upRes.text()).slice(0, 300));
   log('シート更新: ' + matched + ' 行（うち開始時ポイント初回記録: ' + baselines + ' 件 / GAS 未作成でスキップ: ' + pending + ' 件）');
+}
+
+// row の AO列（TIME_SERIES.START_COL）以降で、最初に空いているスロットの 0 始まり位置を返す。
+// 毎回1つずつ順番に埋める前提（間を飛ばさない）。
+function firstEmptyTimeSeriesSlot_(cells) {
+  let i = TIME_SERIES.START_COL - 1; // 0 始まりインデックス
+  while (cells[i] !== undefined && cells[i] !== '') i++;
+  return i - (TIME_SERIES.START_COL - 1);
+}
+
+// 1 始まりの列番号を A1 表記の列名に変換する（41 → 'AO'）
+function colLetter(n) {
+  let s = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
 }
 
 /* ----------------------------------------------------------------- 投げ銭ランキング（sheet4） */
