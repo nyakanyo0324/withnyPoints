@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: write # keepalive（ワークフロー自動無効化の防止）用
 
 concurrency:
   group: withny-points
@@ -56,3 +57,12 @@ jobs:
           fi
           gh secret set WITHNY_SESSION_TOKEN --repo "$GITHUB_REPOSITORY" --body "$(cat .rotated-session-token)"
           echo "::notice::WITHNY_SESSION_TOKEN を更新しました"
+
+      # 60 日間コミットが無いと schedule 付きワークフローは自動で無効化され、
+      # 外部 cron からの repository_dispatch も止まる。毎回 enable を叩いて延命する。
+      - name: Keepalive (prevent 60-day auto-disable)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/withny-points.yml/enable" && echo "keepalive OK" || echo "::warning::keepalive に失敗しました"
