@@ -71,43 +71,28 @@ Google Apps Script は WebSocket を扱えないため、この値だけは Node
 3. JSON 内の `client_email`（`...@....iam.gserviceaccount.com`）をコピー
 4. **対象スプレッドシートを開き、その `client_email` を「編集者」で共有**
 
-### 3. withny のセッショントークン
+### 3. withny のログイン Cookie（`WITHNY_SESSION_TOKEN`）
+
+> 2026-12 の withny 刷新で、旧 `__Secure-next-auth.session-token`（NextAuth）は廃止された。
+> 現在はログイン時に発行される Cookie そのもので認証する。ログインには Cloudflare Turnstile が
+> 必要なのでスクリプトからは自動ログインできず、ブラウザの Cookie を渡す。
 
 1. Chrome で withny にログイン
-2. F12 → **Application** タブ → 左メニュー **Cookies** → `https://www.withny.fun` を選択
-3. `__Secure-next-auth.session-token` の行の **Value** をコピー
-4. その値を `WITHNY_SESSION_TOKEN` に入れる
+2. F12 → **Network** タブ → ページを再読み込み
+3. フィルタに `api/` と入力 → `https://www.withny.fun/api/...`（例: `auth/me`）へのリクエストをクリック
+4. **Headers** → **Request Headers** の `cookie:` 行の**値を丸ごと**コピー
+   （`name1=value1; name2=value2; ...` の形。`cookie: ` の接頭辞が付いていても可）
+5. それを `WITHNY_SESSION_TOKEN` に入れる
 
-> 無期限ではない。数日〜数週間で失効することがある。失効すると Actions が
-> 「accessToken が空です」で失敗するので、そのときブラウザから取り直して Secret を更新する。
+HttpOnly Cookie が含まれるため、コンソールの `document.cookie` では取れない。必ず Network タブから取る。
 
-#### セッショントークンが見つからないとき
-
-`__Secure-next-auth.session-token` は **HttpOnly Cookie** なので、コンソールで
-`document.cookie` と打っても**出てこない**。必ず下記のどれかで取る。
-
-**方法 A: Cookie が分割されている場合**
-値が大きいと `__Secure-next-auth.session-token.0`, `.1` … と番号付きで分かれる。
-その場合は各行の Value を **番号順に連結**した文字列を渡す。
-（`.0` の値 + `.1` の値、間に区切りは入れない）
-または、`__Secure-next-auth.session-token.0=（.0の値）; __Secure-next-auth.session-token.1=（.1の値）`
-のように `name=value; name=value` の形で丸ごと渡してもよい（スクリプトが両対応）。
-
-**方法 B: Network タブから取る（名前が何であれ確実）**
-1. F12 → **Network** タブ → ページを再読み込み
-2. フィルタに `session` と入力 → `https://www.withny.fun/api/auth/session` へのリクエストをクリック
-3. **Headers** → **Request Headers** の `Cookie:` 行を探す
-4. その中の `__Secure-next-auth.session-token=……` の部分（`;` の手前まで）をコピー。
-   分割されていれば `...session-token.0=…; ...session-token.1=…` の両方を含めてコピーし、
-   そのまま `WITHNY_SESSION_TOKEN` に貼る（`name=value` を含む文字列はそのまま送られる）
+> 無期限ではない。失効すると Actions が「auth/me 401: ログイン Cookie が失効しています」で
+> 失敗するので、そのときブラウザから取り直して Secret を更新する。
+> withny が Cookie を更新した場合は、ワークフローが `WITHNY_GH_PAT` を使って Secret を自動で上書きする。
 
 **ログインできているかの確認**
-ブラウザのアドレスバーに `https://www.withny.fun/api/auth/session` を直接開く。
-`{"user":{…},"accessToken":"…"}` が返ればログイン済み。`{}` だけなら未ログイン
-（その状態では session-token Cookie も存在しない）。
-
-**Firefox の場合**
-F12 → **ストレージ** タブ → Cookie → `https://www.withny.fun`。
+ブラウザのアドレスバーで `https://www.withny.fun/api/auth/me` を開き、`{"user":{…}}` が返ればログイン済み
+（未ログインは `Unauthorized`）。
 
 ### 4. GitHub リポジトリと Actions
 
@@ -166,9 +151,9 @@ F12 → **ストレージ** タブ → Cookie → `https://www.withny.fun`。
 - withny の非公開 API・socket.io プロトコルに依存しているため、仕様変更で動かなくなる可能性がある。
   確認ポイント:
   - REST: `GET https://www.withny.fun/api/streams/with-rooms`（配列で `uuid` `title` `startedAt` `cast.user.name` `viewerCount` があるか）
-  - 認証: `GET https://www.withny.fun/api/auth/session` に Cookie を付けて `accessToken` が返るか
-  - socket: `wss://api.withny.fun/socket.io/?uuid=<ivsChannelUuid>&token=<accessToken>&passCode=undefined&EIO=4&transport=websocket`
-    に接続し `40/channels,` を送った後 `42/channels,["leaderBoardUpdate",{...}]` が来るか
+  - 認証: `GET https://www.withny.fun/api/auth/me` に Cookie を付けて `{"user":…}` が返るか
+  - socket: `wss://www.withny.fun/socket.io/?uuid=<ivsChannelUuid>&passCode=undefined&EIO=4&transport=websocket`
+    にログイン Cookie 付きで接続し（未ログインだと `44/channels,{…"SESSION_REVOKED"…}`） `40/channels,` を送った後 `42/channels,["leaderBoardUpdate",{...}]` が来るか
     （`44/channels,{"message":"ivsChannel does not exist..."}` が返るなら UUID の種類が違う）
 - `.env` と サービスアカウント鍵 JSON は資格情報。共有・コミットしないこと（`.gitignore` 済み）。
 

@@ -3,7 +3,7 @@
  * ============================================================
  * 10 分ごとに 1 回だけ実行する短命バッチ。
  *
- *   1. WITHNY_SESSION_TOKEN からアクセストークンを取得
+ *   1. WITHNY_SESSION_TOKEN（ログイン Cookie）が有効か確認
  *   2. 配信中の全枠を取得（https://www.withny.fun/api/streams/with-rooms）
  *   3. 各配信へ socket.io で一瞬だけ接続し、
  *      leaderBoardUpdate イベントの leaderBoard.totalPoint を 1 回受け取って切断
@@ -19,7 +19,7 @@
  * ポイントは、累計値なので次回（10 分後）の実行で書き込めばよい（取りこぼしなし）。
  *
  * 必要な環境変数（GitHub Actions では Secrets）:
- *   WITHNY_SESSION_TOKEN         … ブラウザの __Secure-next-auth.session-token
+ *   WITHNY_SESSION_TOKEN         … ログイン済みブラウザの Cookie ヘッダ丸ごと
  *   SPREADSHEET_ID               … スプレッドシートID
  *   GOOGLE_SERVICE_ACCOUNT_JSON  … サービスアカウント鍵 JSON の中身をそのまま
  *   SHEET_NAME                   … 任意（既定 data2）
@@ -34,7 +34,7 @@ const fs = require('node:fs');
 const WebSocket = require('ws');
 const { JWT } = require('google-auth-library');
 
-// withny がセッション Cookie をローテーションしたら、この名前で新トークンを書き出す。
+// withny がログイン Cookie をローテーションしたら、この名前で更新後の Cookie ヘッダを書き出す。
 // ワークフローがこれを読んで Secret WITHNY_SESSION_TOKEN を更新する。
 const ROTATED_TOKEN_FILE = '.rotated-session-token';
 
@@ -51,8 +51,8 @@ const CFG = {
 };
 
 const REST_STREAMS = 'https://www.withny.fun/api/streams/with-rooms';
-const REST_SESSION = 'https://www.withny.fun/api/auth/session';
-const SOCKET_BASE = 'wss://api.withny.fun/socket.io/'; // Engine.IO v4 / namespace: /channels
+const REST_ME = 'https://www.withny.fun/api/auth/me'; // ログイン Cookie の有効性確認
+const SOCKET_BASE = 'wss://www.withny.fun/socket.io/'; // Engine.IO v4 / namespace: /channels
 const ORIGIN = 'https://www.withny.fun';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -87,13 +87,13 @@ const RANKING_LAST_COL = 'V'; // A(1) + 2 + 2*10 - 1 = V(22)
 async function main() {
   const t0 = Date.now();
 
-  const accessToken = await getWithnyAccessToken();
-  const streams = await getLiveStreams(accessToken);
+  const cookie = await getWithnyCookie();
+  const streams = await getLiveStreams(cookie);
   log('配信中: ' + streams.length + ' 件');
   if (!streams.length) return;
 
   const targets = streams.slice(0, CFG.maxStreams);
-  const results = await runPool(targets, CFG.concurrency, (s) => snapshotStream(s, accessToken));
+  const results = await runPool(targets, CFG.concurrency, (s) => snapshotStream(s, cookie));
 
   const points = results.filter((r) => r && r.totalPoint != null);
   const failed = results.filter((r) => !r || r.totalPoint == null);
@@ -127,95 +127,101 @@ async function main() {
 
 /* ----------------------------------------------------------------- withny 認証 */
 
-// WITHNY_SESSION_TOKEN は次のどれで渡してもよい:
-//   (a) トークンの値だけ                     → __Secure-next-auth.session-token= に包む
-//   (b) name=value 形式の Cookie 断片        → そのまま送る（分割Cookie .0 .1 や複数指定も可）
-//   (c) DevTools の Cookie ヘッダ丸ごと       → そのまま送る
-function buildCookieHeader(raw) {
-  const v = String(raw).trim();
-  if (/(^|;|\s)(__Secure-|__Host-)?next-auth\.session-token(\.\d+)?=/.test(v) || v.includes('session-token=')) {
-    return v; // すでに Cookie 断片
+// 2026-12 の withny 刷新で NextAuth（/api/auth/session → accessToken）は廃止された。
+// 現在はログイン時に発行される Cookie そのもので認証する（API も socket も同じ Cookie）。
+// ログインには Cloudflare Turnstile が必要なので、スクリプトからは自動ログインできない。
+// → WITHNY_SESSION_TOKEN には、ログイン済みブラウザの Cookie ヘッダを丸ごと入れる
+//   （DevTools → Network → www.withny.fun/api/... のリクエスト → Request Headers の cookie の値）。
+
+// "cookie: a=1; b=2" / "a=1; b=2" のどちらでも受け付け、name -> value の Map にする。
+function parseCookieString(raw) {
+  const s = String(raw).trim().replace(/^cookie:\s*/i, '');
+  const jar = new Map();
+  for (const part of s.split(';')) {
+    const i = part.indexOf('=');
+    if (i <= 0) continue;
+    jar.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
   }
-  return '__Secure-next-auth.session-token=' + v;
+  return jar;
 }
 
-// WITHNY_SESSION_TOKEN 入力から「トークンの値だけ」を取り出す（分割 .0 .1 は連結）。
-function sessionTokenValue(raw) {
-  const s = String(raw).trim();
-  const m = [...s.matchAll(/session-token(\.\d+)?=([^;]+)/gi)];
-  if (m.length === 0) return s; // 値だけが渡された
-  if (m.length === 1 && !m[0][1]) return m[0][2].trim();
-  return m.filter((p) => p[1])
-    .sort((a, b) => Number(a[1].slice(1)) - Number(b[1].slice(1)))
-    .map((p) => p[2].trim())
-    .join('');
+function cookieHeaderFromJar(jar) {
+  return [...jar].map(([k, v]) => k + '=' + v).join('; ');
 }
 
-// Set-Cookie 配列から新しい session-token の値を取り出す（分割 .0 .1 は連結）。
-function rotatedTokenFromSetCookie(setCookies) {
-  const found = {};
-  let plain = null;
+// レスポンスの Set-Cookie を jar に反映する。値が変わった（＝ローテーションされた）なら true。
+function mergeSetCookies(jar, setCookies) {
+  let changed = false;
   for (const line of setCookies || []) {
-    const m = line.match(/(?:__Secure-|__Host-)?next-auth\.session-token(\.\d+)?=([^;]+)/i);
-    if (!m) continue;
-    if (m[1]) found[Number(m[1].slice(1))] = m[2];
-    else plain = m[2];
+    const first = String(line).split(';')[0];
+    const i = first.indexOf('=');
+    if (i <= 0) continue;
+    const name = first.slice(0, i).trim();
+    const value = first.slice(i + 1).trim();
+    // ロードバランサのスティッキー Cookie は毎回変わるので保存対象にしない
+    if (/^AWSALB/i.test(name)) continue;
+    const expired = /max-age=0|expires=thu, 01 jan 1970/i.test(line) || value === '';
+    if (expired) continue; // 削除指示は無視（Secret を空にしてしまわないため）
+    if (jar.get(name) !== value) { jar.set(name, value); changed = true; }
   }
-  if (plain != null) return plain;
-  const idx = Object.keys(found).map(Number).sort((a, b) => a - b);
-  if (!idx.length) return null;
-  return idx.map((i) => found[i]).join('');
+  return changed;
 }
 
-async function getWithnyAccessToken() {
-  const res = await fetch(REST_SESSION, {
-    headers: {
-      Cookie: buildCookieHeader(CFG.sessionToken),
-      'User-Agent': UA,
-      Accept: 'application/json',
-    },
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error('auth/session ' + res.status + ': ' + text.slice(0, 200));
+function getSetCookies(res) {
+  if (typeof res.headers.getSetCookie === 'function') return res.headers.getSetCookie();
+  const v = res.headers.get('set-cookie');
+  return v ? [v] : [];
+}
 
-  let json;
-  try { json = JSON.parse(text); }
-  catch (e) { throw new Error('auth/session の JSON 解析に失敗: ' + text.slice(0, 200)); }
-
-  if (!json.accessToken) {
+// ログイン Cookie が有効か /api/auth/me で確認し、送るべき Cookie ヘッダを返す。
+async function getWithnyCookie() {
+  const jar = parseCookieString(CFG.sessionToken);
+  if (jar.size === 0) {
     throw new Error(
-      'accessToken が空です。WITHNY_SESSION_TOKEN が失効しています。' +
-      'ブラウザから __Secure-next-auth.session-token を取り直して Secret を更新してください。'
+      'WITHNY_SESSION_TOKEN に Cookie（name=value; ...）が入っていません。' +
+      'withny の仕様変更で旧 __Secure-next-auth.session-token は使えなくなりました。' +
+      'ログイン済みブラウザの DevTools → Network → www.withny.fun/api/ へのリクエスト → ' +
+      'Request Headers の cookie の値を丸ごと Secret に貼ってください。'
     );
   }
 
-  // 認証成功。セッション Cookie がローテーションされていたら新トークンをファイルに書き出す
+  const res = await fetch(REST_ME, {
+    headers: { Cookie: cookieHeaderFromJar(jar), 'User-Agent': UA, Accept: 'application/json', Origin: ORIGIN },
+  });
+  const text = await res.text();
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      'auth/me ' + res.status + ': ログイン Cookie が失効しています（または旧形式のままです）。' +
+      'ブラウザで withny にログインし直し、Cookie ヘッダを取り直して Secret WITHNY_SESSION_TOKEN を更新してください。'
+    );
+  }
+  if (!res.ok) throw new Error('auth/me ' + res.status + ': ' + text.slice(0, 200));
+
+  let me = null;
+  try { me = JSON.parse(text); } catch (e) { /* noop */ }
+  if (!me || !me.user) throw new Error('auth/me の応答にユーザーがありません: ' + text.slice(0, 200));
+  log('withny ログイン確認 OK');
+
+  // Cookie がローテーションされていたら、更新後の Cookie ヘッダ全体をファイルに書き出す
   // （ワークフローがこれを読んで Secret WITHNY_SESSION_TOKEN を更新する）。
   try {
-    const setCookies = typeof res.headers.getSetCookie === 'function'
-      ? res.headers.getSetCookie()
-      : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
-    const rotated = rotatedTokenFromSetCookie(setCookies);
-    if (rotated && rotated !== sessionTokenValue(CFG.sessionToken)) {
-      fs.writeFileSync(ROTATED_TOKEN_FILE, rotated, 'utf8');
-      log('session-token がローテーションされました → ' + ROTATED_TOKEN_FILE + ' に保存 (' + rotated.length + '文字)');
+    if (mergeSetCookies(jar, getSetCookies(res))) {
+      const header = cookieHeaderFromJar(jar);
+      fs.writeFileSync(ROTATED_TOKEN_FILE, header, 'utf8');
+      log('ログイン Cookie がローテーションされました → ' + ROTATED_TOKEN_FILE + ' に保存');
     }
   } catch (e) {
     log('ローテーション保存の処理でエラー: ' + (e && e.message ? e.message : e));
   }
 
-  return json.accessToken;
+  return cookieHeaderFromJar(jar);
 }
 
 /* ----------------------------------------------------------------- 配信一覧 */
 
-async function getLiveStreams(accessToken) {
+async function getLiveStreams(cookie) {
   const res = await fetch(REST_STREAMS, {
-    headers: {
-      Authorization: 'Bearer ' + accessToken,
-      'User-Agent': UA,
-      Accept: 'application/json',
-    },
+    headers: { Cookie: cookie, 'User-Agent': UA, Accept: 'application/json' },
   });
   if (!res.ok) throw new Error('streams/with-rooms ' + res.status + ': ' + (await res.text()).slice(0, 200));
 
@@ -235,13 +241,15 @@ async function getLiveStreams(accessToken) {
 
 /* ----------------------------------------------------------------- 1 配信スナップショット */
 
-// withny-dl（実績あり）と同じ生フレーム手順で socket.io に接続する:
-//   1. wss://api.withny.fun/socket.io/?uuid=..&token=..&passCode=..&EIO=4&transport=websocket
+// withny 公式フロント（socket.io-client, transports: websocket, withCredentials）と同じ手順:
+//   1. wss://www.withny.fun/socket.io/?uuid=<ivsChannelUuid>&passCode=..&EIO=4&transport=websocket
+//      （ログイン Cookie をヘッダで送る。token クエリは廃止）
 //   2. サーバから "0{...}"（Engine.IO open）→ クライアントから "40/channels," を送る
 //   3. サーバから "40/channels,{...}"（ネームスペース接続OK）
+//      未ログイン/失効だと "44/channels,{...SESSION_REVOKED...}"
 //   4. サーバから "42/channels,[\"leaderBoardUpdate\",{...}]" を待つ
 //   ・"2"(ping) が来たら "3"(pong) を返す
-function snapshotStream(stream, accessToken) {
+function snapshotStream(stream, cookie) {
   return new Promise((resolve) => {
     if (!stream.ivsChannelUuid) {
       resolve({ uuid: stream.uuid, totalPoint: null, note: 'no-ivsChannel' });
@@ -249,7 +257,6 @@ function snapshotStream(stream, accessToken) {
     }
     const qs = new URLSearchParams({
       uuid: stream.ivsChannelUuid, // サーバが要求するのは ivsChannel の UUID（配信 UUID ではない）
-      token: accessToken,
       passCode: stream.passCode || 'undefined',
       EIO: '4',
       transport: 'websocket',
@@ -260,7 +267,7 @@ function snapshotStream(stream, accessToken) {
     let nsConnected = false;
 
     const ws = new WebSocket(url, {
-      headers: { Origin: ORIGIN, 'User-Agent': UA },
+      headers: { Origin: ORIGIN, 'User-Agent': UA, Cookie: cookie },
       handshakeTimeout: 15000,
     });
 
