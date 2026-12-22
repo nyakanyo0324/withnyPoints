@@ -2,7 +2,9 @@
  * withny ログイン Cookie 更新ツール（ローカル PC 用）
  * update-cookie.bat をダブルクリックして使う。
  *
- *   1. 専用プロファイルの Chrome で withny を開く（未ログインなら人が手でログインする）
+ *   1. 専用プロファイルの Chrome で withny を開く。未ログインなら、普通の Chrome として
+ *      開き直すので、人が手でログインしてウィンドウを閉じる
+ *      （Google は remote-debugging 付きの Chrome でのログインを拒否するため）
  *   2. ログイン Cookie を読み取り、/api/auth/me で有効か確認
  *   3. GitHub の Secret WITHNY_SESSION_TOKEN を更新（gh CLI を使用）
  *   4. Actions を手動実行し、結果を表示
@@ -29,7 +31,6 @@ const UA = // points-snapshot.js と同じ
 // ログイン情報が入るので、公開リポジトリのフォルダの外に置く
 const PROFILE = path.join(process.env.LOCALAPPDATA || '', 'withny-cookie-updater', 'chrome-profile');
 const PORT_FILE = path.join(PROFILE, 'DevToolsActivePort');
-const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 const RUN_TIMEOUT_MS = 10 * 60 * 1000;
 const CHECK_ONLY = process.argv.includes('--check');
 
@@ -84,21 +85,30 @@ async function connectFromPortFile() {
   } catch (e) { return null; }
 }
 
-async function openChrome() {
+function chromeExe() {
   const exe = findExe([process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
     .filter(Boolean).map((d) => path.join(d, 'Google', 'Chrome', 'Application', 'chrome.exe')));
   if (!exe) throw new Error('Google Chrome が見つかりません。');
+  return exe;
+}
 
+const BASE_ARGS = [
+  '--user-data-dir=' + PROFILE,
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--disable-background-mode', // ウィンドウを閉じたら確実に終了させる
+];
+
+async function openChrome() {
+  const exe = chromeExe();
   fs.mkdirSync(PROFILE, { recursive: true });
   // 前回の専用 Chrome が開いたままなら、それを使う
   const existing = await connectFromPortFile();
   if (!existing) fs.rmSync(PORT_FILE, { force: true });
 
   spawn(exe, [
-    '--user-data-dir=' + PROFILE,
+    ...BASE_ARGS,
     '--remote-debugging-port=0', // 空きポートを自動選択（この PC 内からのみ接続可）
-    '--no-first-run',
-    '--no-default-browser-check',
     SITE,
   ], { detached: true, stdio: 'ignore' }).unref();
   if (existing) return existing;
@@ -109,6 +119,33 @@ async function openChrome() {
     if (ws) return ws;
   }
   throw new Error('専用の Chrome に接続できませんでした。開いている専用 Chrome を閉じて、やり直してください。');
+}
+
+// Cookie 読み取り用の Chrome を閉じ、完全に終了するまで待つ
+async function closeChrome(ws) {
+  await cdp(ws, 'Browser.close').catch(() => {});
+  ws.terminate();
+  for (let i = 0; i < 40; i++) {
+    await sleep(500);
+    const again = await connectFromPortFile();
+    if (!again) { await sleep(2000); return; }
+    again.terminate();
+  }
+  throw new Error('専用の Chrome を閉じられませんでした。手動で閉じて、やり直してください。');
+}
+
+// 普通の Chrome として開き、人がログインしてウィンドウを閉じるまで待つ
+function manualLogin() {
+  return new Promise((resolve, reject) => {
+    const t0 = Date.now();
+    const child = spawn(chromeExe(), [...BASE_ARGS, SITE], { stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('exit', () => {
+      if (Date.now() - t0 < 3000) {
+        reject(new Error('専用の Chrome がすでに開いています。閉じてから、やり直してください。'));
+      } else resolve();
+    });
+  });
 }
 
 let nextId = 1;
@@ -152,26 +189,14 @@ async function isLoggedIn(header) {
   try { return !!JSON.parse(text).user; } catch (e) { return false; }
 }
 
-async function waitForLogin(ws) {
-  const deadline = Date.now() + LOGIN_TIMEOUT_MS;
-  let last = null;
-  let prompted = false;
+// ログイン済みなら Cookie を返す。未ログインなら null
+async function readLogin() {
+  const ws = await openChrome();
   await sleep(5000); // ページ表示時に Cookie が更新される場合に備える
-  while (Date.now() < deadline) {
-    const cookies = selectCookies((await cdp(ws, 'Storage.getCookies')).cookies);
-    const header = cookies.map((c) => c.name + '=' + c.value).join('; ');
-    if (header && header !== last) { // 変化があったときだけ withny に問い合わせる
-      last = header;
-      if (await isLoggedIn(header)) return { header, cookies };
-    }
-    if (!prompted) {
-      prompted = true;
-      console.log('→ 開いた Chrome で withny にログインしてください（最大 10 分待ちます）。');
-      console.log('  ログインすると自動で次へ進みます。');
-    }
-    await sleep(3000);
-  }
-  throw new Error('10 分以内にログインを確認できませんでした。');
+  const cookies = selectCookies((await cdp(ws, 'Storage.getCookies')).cookies);
+  await closeChrome(ws);
+  const header = cookies.map((c) => c.name + '=' + c.value).join('; ');
+  return header && (await isLoggedIn(header)) ? { header, cookies } : null;
 }
 
 function printExpiry(cookies) {
@@ -207,12 +232,21 @@ async function runWorkflow(exe) {
 async function main() {
   const exe = CHECK_ONLY ? null : prepareGh();
   console.log('専用の Chrome で withny を開きます…');
-  const ws = await openChrome();
-  const { header, cookies } = await waitForLogin(ws);
+  console.log('（ログイン状態を確認します。この Chrome は自動で閉じるので、操作しないでください）');
+  let login = await readLogin();
+  if (!login) {
+    console.log('\n→ ログインが必要です。もう一度開く Chrome で withny にログインしてください。');
+    console.log('  ログインできたら、その Chrome のウィンドウをすべて閉じてください（ログアウトはしない）。');
+    await manualLogin();
+    console.log('ログイン状態を確認しています…');
+    login = await readLogin();
+  }
+  if (!login) throw new Error('withny へのログインを確認できませんでした。\n' +
+    'ログインしてから閉じたのにこの表示が出る場合は、Chrome を閉じると消える Cookie の可能性があります。\n' +
+    'README の「3. withny のログイン Cookie」の手順で、手動で更新してください。');
+  const { header, cookies } = login;
   console.log('withny ログイン確認 OK');
   printExpiry(cookies);
-  await cdp(ws, 'Browser.close').catch(() => {}); // 専用 Chrome だけを閉じる
-  ws.terminate();
 
   if (CHECK_ONLY) { console.log('--check のため、Secret は更新していません。'); return; }
   gh(exe, ['secret', 'set', SECRET, '--repo', REPO], header); // 値は標準入力で渡す
@@ -227,4 +261,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { selectCookies, openChrome, cdp, isLoggedIn };
+module.exports = { openChrome, closeChrome, manualLogin, cdp };

@@ -97,7 +97,7 @@ HttpOnly Cookie が含まれるため、コンソールの `document.cookie` で
 #### 2 回目以降の更新: `update-cookie.bat`
 
 Cookie が失効したら `update-cookie.bat` をダブルクリックする。専用の Chrome が開くので、
-ログインが切れていれば手動でログインする。Cookie の取得・Secret の更新・Actions の実行は自動で行う。
+ログインが切れていれば手動でログインし、その Chrome を閉じる。Cookie の取得・Secret の更新・Actions の実行は自動で行う。
 
 初回だけ準備が必要: `winget install --id GitHub.cli` → 新しい PowerShell で `gh auth login`
 
