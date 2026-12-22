@@ -1,0 +1,230 @@
+/**
+ * withny ログイン Cookie 更新ツール（ローカル PC 用）
+ * update-cookie.bat をダブルクリックして使う。
+ *
+ *   1. 専用プロファイルの Chrome で withny を開く（未ログインなら人が手でログインする）
+ *   2. ログイン Cookie を読み取り、/api/auth/me で有効か確認
+ *   3. GitHub の Secret WITHNY_SESSION_TOKEN を更新（gh CLI を使用）
+ *   4. Actions を手動実行し、結果を表示
+ *
+ * Cookie の値は画面にもファイルにも出さない。
+ * `--check` を付けると 3・4 を行わず、ログイン確認だけする。
+ */
+
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+const WebSocket = require('ws');
+
+const REPO = 'nyakanyo0324/withnyPoints';
+const WORKFLOW = 'withny-points.yml';
+const SECRET = 'WITHNY_SESSION_TOKEN';
+const SITE = 'https://www.withny.fun/';
+const HOST = 'www.withny.fun';
+const UA = // points-snapshot.js と同じ
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+// ログイン情報が入るので、公開リポジトリのフォルダの外に置く
+const PROFILE = path.join(process.env.LOCALAPPDATA || '', 'withny-cookie-updater', 'chrome-profile');
+const PORT_FILE = path.join(PROFILE, 'DevToolsActivePort');
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+const RUN_TIMEOUT_MS = 10 * 60 * 1000;
+const CHECK_ONLY = process.argv.includes('--check');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ------------------------------------------------------------- gh CLI */
+
+function findExe(candidates) {
+  return candidates.find((p) => p && fs.existsSync(p));
+}
+
+function findGh() {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  return findExe([
+    ...dirs.map((d) => path.join(d, 'gh.exe')),
+    path.join(process.env.ProgramFiles || '', 'GitHub CLI', 'gh.exe'),
+  ]);
+}
+
+function gh(exe, args, input) {
+  const r = spawnSync(exe, args, { input, encoding: 'utf8', windowsHide: true });
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw new Error('gh ' + args.slice(0, 2).join(' ') + ' 失敗: ' + (r.stderr || '').trim());
+  return r.stdout.trim();
+}
+
+function prepareGh() {
+  const exe = findGh();
+  if (!exe) {
+    throw new Error('GitHub CLI (gh) が見つかりません。PowerShell で次を実行してください:\n' +
+      '  winget install --id GitHub.cli\n  （新しい PowerShell を開いて）gh auth login');
+  }
+  try { gh(exe, ['auth', 'status', '--hostname', 'github.com']); }
+  catch (e) { throw new Error('gh が GitHub にログインしていません。PowerShell で gh auth login を実行してください。'); }
+  return exe;
+}
+
+/* ------------------------------------------------------------- Chrome */
+
+function connect(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { handshakeTimeout: 3000 });
+    ws.once('open', () => { ws.on('error', () => {}); resolve(ws); });
+    ws.once('error', reject);
+  });
+}
+
+async function connectFromPortFile() {
+  try {
+    const [port, wsPath] = fs.readFileSync(PORT_FILE, 'utf8').trim().split(/\r?\n/);
+    return await connect('ws://127.0.0.1:' + port + wsPath);
+  } catch (e) { return null; }
+}
+
+async function openChrome() {
+  const exe = findExe([process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+    .filter(Boolean).map((d) => path.join(d, 'Google', 'Chrome', 'Application', 'chrome.exe')));
+  if (!exe) throw new Error('Google Chrome が見つかりません。');
+
+  fs.mkdirSync(PROFILE, { recursive: true });
+  // 前回の専用 Chrome が開いたままなら、それを使う
+  const existing = await connectFromPortFile();
+  if (!existing) fs.rmSync(PORT_FILE, { force: true });
+
+  spawn(exe, [
+    '--user-data-dir=' + PROFILE,
+    '--remote-debugging-port=0', // 空きポートを自動選択（この PC 内からのみ接続可）
+    '--no-first-run',
+    '--no-default-browser-check',
+    SITE,
+  ], { detached: true, stdio: 'ignore' }).unref();
+  if (existing) return existing;
+
+  for (let i = 0; i < 60; i++) {
+    await sleep(500);
+    const ws = await connectFromPortFile();
+    if (ws) return ws;
+  }
+  throw new Error('専用の Chrome に接続できませんでした。開いている専用 Chrome を閉じて、やり直してください。');
+}
+
+let nextId = 1;
+function cdp(ws, method) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    const cleanup = () => { clearTimeout(timer); ws.off('message', onMsg); ws.off('close', onClose); };
+    const onMsg = (raw) => {
+      const m = JSON.parse(raw.toString());
+      if (m.id !== id) return;
+      cleanup();
+      if (m.error) reject(new Error(m.error.message)); else resolve(m.result);
+    };
+    const onClose = () => { cleanup(); reject(new Error('Chrome が閉じられました。もう一度実行してください。')); };
+    const timer = setTimeout(() => { cleanup(); reject(new Error('Chrome が応答しません。')); }, 10000);
+    if (ws.readyState !== WebSocket.OPEN) { onClose(); return; }
+    ws.on('message', onMsg);
+    ws.on('close', onClose);
+    ws.send(JSON.stringify({ id, method }));
+  });
+}
+
+// ブラウザが https://www.withny.fun/api/auth/me と /socket.io/ に送る Cookie だけを選ぶ
+function selectCookies(all) {
+  const pathOk = (p) => ['/api/auth/me', '/socket.io/'].some(
+    (t) => t === p || t.startsWith(p.endsWith('/') ? p : p + '/'));
+  const domainOk = (d) => (d.startsWith('.') ? ('.' + HOST).endsWith(d) : d === HOST);
+  return all.filter((c) => domainOk(c.domain) && pathOk(c.path));
+}
+
+/* ------------------------------------------------------------- withny */
+
+async function isLoggedIn(header) {
+  const res = await fetch(SITE + 'api/auth/me', {
+    headers: { Cookie: header, 'User-Agent': UA, Accept: 'application/json', Origin: 'https://' + HOST },
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text();
+  if (res.status === 401) return false;
+  if (!res.ok) throw new Error('withny の応答が異常です: auth/me ' + res.status);
+  try { return !!JSON.parse(text).user; } catch (e) { return false; }
+}
+
+async function waitForLogin(ws) {
+  const deadline = Date.now() + LOGIN_TIMEOUT_MS;
+  let last = null;
+  let prompted = false;
+  await sleep(5000); // ページ表示時に Cookie が更新される場合に備える
+  while (Date.now() < deadline) {
+    const cookies = selectCookies((await cdp(ws, 'Storage.getCookies')).cookies);
+    const header = cookies.map((c) => c.name + '=' + c.value).join('; ');
+    if (header && header !== last) { // 変化があったときだけ withny に問い合わせる
+      last = header;
+      if (await isLoggedIn(header)) return { header, cookies };
+    }
+    if (!prompted) {
+      prompted = true;
+      console.log('→ 開いた Chrome で withny にログインしてください（最大 10 分待ちます）。');
+      console.log('  ログインすると自動で次へ進みます。');
+    }
+    await sleep(3000);
+  }
+  throw new Error('10 分以内にログインを確認できませんでした。');
+}
+
+function printExpiry(cookies) {
+  console.log('Cookie の期限（値は表示しません）:');
+  for (const c of cookies) {
+    const exp = c.expires > 0 ? new Date(c.expires * 1000).toLocaleString('ja-JP') : 'ブラウザを閉じるまで';
+    console.log('  ' + c.name + ' … ' + exp);
+  }
+}
+
+/* ------------------------------------------------------------- Actions */
+
+async function runWorkflow(exe) {
+  const latest = () => JSON.parse(gh(exe, ['run', 'list', '--repo', REPO, '--workflow', WORKFLOW,
+    '--event', 'workflow_dispatch', '--limit', '1', '--json', 'databaseId,status,conclusion,url']))[0];
+  const before = latest();
+  gh(exe, ['workflow', 'run', WORKFLOW, '--repo', REPO]);
+  console.log('Actions を実行しました。結果を待っています…');
+
+  const deadline = Date.now() + RUN_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await sleep(5000);
+    const run = latest();
+    if (!run || (before && run.databaseId === before.databaseId) || run.status !== 'completed') continue;
+    if (run.conclusion === 'success') { console.log('✅ 成功しました: ' + run.url); return; }
+    throw new Error('Secret は更新済みですが、Actions の結果が ' + run.conclusion + ' でした: ' + run.url);
+  }
+  throw new Error('Secret は更新済みですが、Actions の完了を確認できませんでした。Actions タブを確認してください。');
+}
+
+/* ------------------------------------------------------------- メイン */
+
+async function main() {
+  const exe = CHECK_ONLY ? null : prepareGh();
+  console.log('専用の Chrome で withny を開きます…');
+  const ws = await openChrome();
+  const { header, cookies } = await waitForLogin(ws);
+  console.log('withny ログイン確認 OK');
+  printExpiry(cookies);
+  await cdp(ws, 'Browser.close').catch(() => {}); // 専用 Chrome だけを閉じる
+  ws.terminate();
+
+  if (CHECK_ONLY) { console.log('--check のため、Secret は更新していません。'); return; }
+  gh(exe, ['secret', 'set', SECRET, '--repo', REPO], header); // 値は標準入力で渡す
+  console.log('Secret ' + SECRET + ' を更新しました。');
+  await runWorkflow(exe);
+}
+
+if (require.main === module) {
+  main().then(() => process.exit(0), (e) => {
+    console.error('\n[ERROR] ' + (e && e.message ? e.message : e));
+    process.exit(1);
+  });
+}
+
+module.exports = { selectCookies, openChrome, cdp, isLoggedIn };

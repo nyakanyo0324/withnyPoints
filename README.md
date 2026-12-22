@@ -94,6 +94,15 @@ HttpOnly Cookie が含まれるため、コンソールの `document.cookie` で
 ブラウザのアドレスバーで `https://www.withny.fun/api/auth/me` を開き、`{"user":{…}}` が返ればログイン済み
 （未ログインは `Unauthorized`）。
 
+#### 2 回目以降の更新: `update-cookie.bat`
+
+Cookie が失効したら `update-cookie.bat` をダブルクリックする。専用の Chrome が開くので、
+ログインが切れていれば手動でログインする。Cookie の取得・Secret の更新・Actions の実行は自動で行う。
+
+初回だけ準備が必要: `winget install --id GitHub.cli` → 新しい PowerShell で `gh auth login`
+
+ログイン情報は `%LOCALAPPDATA%\withny-cookie-updater` に保存される（リポジトリの外。共有しないこと）。
+
 ### 4. GitHub リポジトリと Actions
 
 1. GitHub で**新しいリポジトリ**を作る（Private でよい）
